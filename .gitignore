@@ -1,14 +1,45 @@
+# Build artifacts, debug symbols, and archives (Rust / Windows)
 target/
 **/*.rs.bk
 *.pdb
 *.exe
 *.zip
-*.log
+
+# Credentials, tokens, and local configuration
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+secrets.toml
+token.json
+session.json
 config.local.*
 settings.json
+settings.local.*
+
+# Logs, cache, reports, and backups
+*.log
+logs/
+cache/
 REPORTE_*.md
-.vscode/
-.idea/
+*.bak
+*.tmp
+*_backup_*
+
+# Property-based testing regressions (proptest)
 /proptest-regressions/
 **/*.proptest-regressions
+
+# IDEs, AI agents, and OS files
+.vscode/
+.idea/
+.gemini/
+.t3/
+Thumbs.db
+desktop.ini
+.DS_Store

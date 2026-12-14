@@ -5,7 +5,8 @@ use hidapi::{DeviceInfo, HidApi, HidDevice};
 
 use crate::model::{BatteryLevel, ConnectionType, DeviceBattery, DeviceKind};
 use crate::providers::hid_hub::{
-    group_by_device, hid_feature_into, hid_read_into, physical_interface_key, HidProtocolHandler,
+    deduplicate_by_active_name, group_by_device, hid_feature_into, hid_read_into,
+    physical_interface_key, HidProtocolHandler,
 };
 
 /// CompX / Beken / VXE / ATK / MCHOSE 2.4 GHz mouse receiver Vendor IDs.
@@ -17,6 +18,23 @@ pub const COMPX_CMD_GET_BATTERY: u8 = 0x04;
 /// Verify against your hardware using `cargo run --bin probe_mouse`.
 pub const BATTERY_LEVEL_INDEX: usize = 6;
 pub const CHARGING_FLAG_INDEX: usize = 7;
+
+const KNOWN_COMPX_MICE: &[(u16, u16, &str, ConnectionType)] = &[
+    (0x3554, 0xF55D, "Redragon K1NG Pro 1K", ConnectionType::Dongle24Ghz),
+    (0x3554, 0xF5D5, "Redragon K1NG Pro 1K", ConnectionType::Dongle24Ghz),
+    (0x3554, 0xF55E, "Redragon K1NG Pro 1K", ConnectionType::Wired),
+    (0x3554, 0xF55F, "Redragon K1NG Pro 1K", ConnectionType::Wired),
+    (0x3554, 0xF54D, "Redragon K1NG Pro 4K", ConnectionType::Dongle24Ghz),
+    (0x3554, 0xF54F, "Redragon K1NG Pro 4K", ConnectionType::Dongle24Ghz),
+    (0x3554, 0xF54E, "Redragon K1NG Pro 4K", ConnectionType::Wired),
+];
+
+fn lookup_known_compx_mouse(vid: u16, pid: u16) -> Option<(&'static str, ConnectionType)> {
+    KNOWN_COMPX_MICE
+        .iter()
+        .find(|&&(v, p, _, _)| v == vid && p == pid)
+        .map(|&(_, _, name, conn)| (name, conn))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompxResponse {
@@ -69,15 +87,24 @@ impl HidProtocolHandler for RedragonProvider {
             });
 
             let vid = interfaces[0].vendor_id();
-            let display_name = interfaces
-                .iter()
-                .find_map(|i| clean_product_name(i.product_string()))
+            let pid = interfaces[0].product_id();
+            let known_mouse = lookup_known_compx_mouse(vid, pid);
+            let display_name = known_mouse
+                .map(|(name, _)| name.to_string())
+                .or_else(|| {
+                    interfaces
+                        .iter()
+                        .find_map(|i| clean_product_name(i.product_string()))
+                })
                 .or_else(|| {
                     interfaces
                         .iter()
                         .find_map(|i| clean_manufacturer_fallback(i.manufacturer_string()))
                 })
                 .unwrap_or_else(|| default_name_for_vid(vid));
+            let connection = known_mouse
+                .map(|(_, conn)| conn)
+                .unwrap_or(ConnectionType::Dongle24Ghz);
 
             let mut outcome = CompxResponse::Unrelated;
 
@@ -129,6 +156,16 @@ impl HidProtocolHandler for RedragonProvider {
                 }
             }
 
+            if outcome == CompxResponse::Unrelated && (known_mouse.is_some() || cached.is_some()) {
+                outcome = CompxResponse::OfflineOrNak;
+                if let Some(cached_entry) = cached {
+                    self.transport_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(group_key.clone(), cached_entry);
+                }
+            }
+
             let Some((level, charging)) = compx_outcome_to_battery(outcome) else {
                 // Device never answered the CompX/Nordic64 battery protocol; skip to avoid ghost entries.
                 continue;
@@ -139,7 +176,7 @@ impl HidProtocolHandler for RedragonProvider {
                 name: display_name,
                 level,
                 charging,
-                connection: ConnectionType::Dongle24Ghz,
+                connection,
                 kind: DeviceKind::Mouse,
             });
         }
@@ -149,7 +186,7 @@ impl HidProtocolHandler for RedragonProvider {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, _| seen_keys.contains(k));
 
-        results
+        deduplicate_by_active_name(results)
     }
 }
 
@@ -209,13 +246,8 @@ pub fn classify_compx_response(resp: &[u8]) -> CompxResponse {
         return CompxResponse::OfflineOrNak;
     }
     let charging = resp[CHARGING_FLAG_INDEX] != 0;
-    // Byte 5 carries the payload/online indicator (0 while not charging means mouse is asleep,
-    // even if dongle RAM still holds the last known battery byte).
-    if resp[5] == 0 && !charging {
-        return CompxResponse::OfflineOrNak;
-    }
     let level = resp[BATTERY_LEVEL_INDEX];
-    if level > 100 {
+    if (level == 0 && !charging) || level > 100 {
         return CompxResponse::OfflineOrNak;
     }
     CompxResponse::Battery { level, charging }
@@ -417,13 +449,33 @@ mod tests {
         finalize_checksum(&mut resp);
         assert_eq!(parse_compx_battery_response(&resp), None);
 
-        // Cached RAM battery byte with resp[5] == 0 and not charging -> OfflineOrNak (asleep)
+        // Level 0 while not charging -> OfflineOrNak (asleep)
         resp[2] = 0x00;
         resp[5] = 0x00;
-        resp[BATTERY_LEVEL_INDEX] = 85;
+        resp[BATTERY_LEVEL_INDEX] = 0;
         resp[CHARGING_FLAG_INDEX] = 0;
         finalize_checksum(&mut resp);
         assert_eq!(classify_compx_response(&resp), CompxResponse::OfflineOrNak);
+    }
+
+    #[test]
+    fn parses_cx52850p_response_with_zero_byte5() {
+        let mut resp = [0u8; 17];
+        resp[0] = COMPX_REPORT_ID;
+        resp[1] = COMPX_CMD_GET_BATTERY;
+        resp[2] = 0x00;
+        resp[5] = 0x00;
+        resp[BATTERY_LEVEL_INDEX] = 74;
+        resp[CHARGING_FLAG_INDEX] = 0;
+        finalize_checksum(&mut resp);
+
+        assert_eq!(
+            classify_compx_response(&resp),
+            CompxResponse::Battery {
+                level: 74,
+                charging: false
+            }
+        );
     }
 
     #[test]
