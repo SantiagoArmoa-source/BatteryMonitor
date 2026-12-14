@@ -1,0 +1,14 @@
+target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.zip
+*.log
+.env
+config.local.*
+settings.json
+REPORTE_*.md
+.vscode/
+.idea/
+/proptest-regressions/
+**/*.proptest-regressions

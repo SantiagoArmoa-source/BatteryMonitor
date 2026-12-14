@@ -1,0 +1,39 @@
+[package]
+name = "battery-monitor"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["Santiago Armoa"]
+description = "Lightweight native Windows system tray battery monitor for Bluetooth, XInput, and HID wireless peripherals."
+license = "MIT"
+repository = "https://github.com/SantiagoArmoa-source/BatteryMonitor"
+default-run = "battery-monitor"
+
+[dependencies]
+tray-icon = "0.20"
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
+windows = { version = "0.58", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
