@@ -132,7 +132,8 @@ pub fn hid_feature_into<'a>(dev: &HidDevice, buf: &'a mut [u8]) -> Option<&'a [u
 
 /// Deduplicates per-provider device readings by case-insensitive device name:
 /// - Keeps at most one active (`level.is_some()`) entry per name.
-/// - Drops sleeping (`level.is_none()`) entries when an active entry of the same name exists.
+/// - Drops sleeping (`level.is_none()`) entries when an active entry or an earlier
+///   sleeping entry of the same name already exists.
 pub fn deduplicate_by_active_name(devices: Vec<DeviceBattery>) -> Vec<DeviceBattery> {
     let mut out: Vec<DeviceBattery> = Vec::with_capacity(devices.len());
     for d in devices {
@@ -145,6 +146,12 @@ pub fn deduplicate_by_active_name(devices: Vec<DeviceBattery>) -> Vec<DeviceBatt
             }
             out.push(d);
         } else {
+            if out
+                .iter()
+                .any(|e| eq_trimmed_ignore_case(&e.name, &d.name))
+            {
+                continue;
+            }
             out.push(d);
         }
     }
@@ -167,36 +174,22 @@ pub fn deduplicate_by_active_name(devices: Vec<DeviceBattery>) -> Vec<DeviceBatt
     out
 }
 
-/// Unified physical device grouping key across USB/2.4 GHz HID providers:
-/// prefers non-zero serial number, otherwise normalizes the Windows HID path
-/// without `mi_XX` so all interfaces of one dongle merge cleanly.
-pub fn physical_device_key(info: &DeviceInfo) -> String {
+fn build_physical_key(
+    info: &DeviceInfo,
+    require_nonzero_serial: bool,
+    include_vid_pid_in_serial: bool,
+    strip_mi: bool,
+) -> String {
     let serial = info.serial_number().unwrap_or_default().trim();
-    if !serial.is_empty() && serial.bytes().any(|b| b != b'0') {
-        let mut out = String::with_capacity(3 + serial.len());
-        out.push_str("sn:");
-        for ch in serial.chars() {
-            out.push(ch.to_ascii_lowercase());
-        }
-        return out;
-    }
-
-    let raw_path = info.path().to_string_lossy();
-    let mut out = String::with_capacity(32);
-    let _ = write!(out, "{:04x}:{:04x}:", info.vendor_id(), info.product_id());
-    if !write_normalized_windows_hid_path(&raw_path, true, &mut out) {
-        let _ = write!(out, "if{}", info.interface_number());
-    }
-    out
-}
-
-/// Builds a stable grouping key for multiple top-level HID collections belonging
-/// to the same physical USB interface/dongle on Windows, even when `serial_number` is empty.
-pub fn physical_interface_key(info: &DeviceInfo) -> String {
-    let serial = info.serial_number().unwrap_or_default().trim();
-    if !serial.is_empty() {
+    let serial_valid =
+        !serial.is_empty() && (!require_nonzero_serial || serial.bytes().any(|b| b != b'0'));
+    if serial_valid {
         let mut out = String::with_capacity(13 + serial.len());
-        let _ = write!(out, "{:04x}:{:04x}:sn:", info.vendor_id(), info.product_id());
+        if include_vid_pid_in_serial {
+            let _ = write!(out, "{:04x}:{:04x}:sn:", info.vendor_id(), info.product_id());
+        } else {
+            out.push_str("sn:");
+        }
         for ch in serial.chars() {
             out.push(ch.to_ascii_lowercase());
         }
@@ -206,10 +199,23 @@ pub fn physical_interface_key(info: &DeviceInfo) -> String {
     let raw_path = info.path().to_string_lossy();
     let mut out = String::with_capacity(48);
     let _ = write!(out, "{:04x}:{:04x}:", info.vendor_id(), info.product_id());
-    if !write_normalized_windows_hid_path(&raw_path, false, &mut out) {
+    if !write_normalized_windows_hid_path(&raw_path, strip_mi, &mut out) {
         let _ = write!(out, "if{}", info.interface_number());
     }
     out
+}
+
+/// Unified physical device grouping key across USB/2.4 GHz HID providers:
+/// prefers non-zero serial number, otherwise normalizes the Windows HID path
+/// without `mi_XX` so all interfaces of one dongle merge cleanly.
+pub fn physical_device_key(info: &DeviceInfo) -> String {
+    build_physical_key(info, true, false, true)
+}
+
+/// Builds a stable grouping key for multiple top-level HID collections belonging
+/// to the same physical USB interface/dongle on Windows, even when `serial_number` is empty.
+pub fn physical_interface_key(info: &DeviceInfo) -> String {
+    build_physical_key(info, false, true, false)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -293,6 +299,42 @@ mod tests {
         );
         // Regression test for counterexample discovered by proptest: multibyte UTF-8 at byte 3
         assert!(normalize_windows_hid_path("#  ®#").is_some());
+    }
+
+    #[test]
+    fn deduplicate_by_active_name_collapses_duplicate_sleeping_entries() {
+        use crate::model::{BatteryLevel, ConnectionType, DeviceKind};
+        let sleep_a = DeviceBattery {
+            id: "d1".into(),
+            name: "Viper V2 Pro".into(),
+            level: None,
+            charging: false,
+            connection: ConnectionType::Dongle24Ghz,
+            kind: DeviceKind::Mouse,
+        };
+        let sleep_b = DeviceBattery {
+            id: "d2".into(),
+            name: " viper v2 pro ".into(),
+            level: None,
+            charging: false,
+            connection: ConnectionType::Dongle24Ghz,
+            kind: DeviceKind::Mouse,
+        };
+        let deduped = deduplicate_by_active_name(vec![sleep_a.clone(), sleep_b]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, "d1");
+
+        let active = DeviceBattery {
+            id: "d3".into(),
+            name: "VIPER V2 PRO".into(),
+            level: BatteryLevel::new(82),
+            charging: true,
+            connection: ConnectionType::Wired,
+            kind: DeviceKind::Mouse,
+        };
+        let with_active = deduplicate_by_active_name(vec![sleep_a, active]);
+        assert_eq!(with_active.len(), 1);
+        assert_eq!(with_active[0].id, "d3");
     }
 
     proptest::proptest! {

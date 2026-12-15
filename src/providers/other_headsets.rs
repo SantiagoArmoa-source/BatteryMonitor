@@ -170,7 +170,7 @@ impl OtherHeadsetsProvider {
         }
 
         let dev = handles.get(cache_id)?;
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 65];
         let mut latest: Option<OtherDeviceBattery> = None;
         let mut remove_handle = false;
 
@@ -330,7 +330,7 @@ fn interface_priority(info: &DeviceInfo, protocol: OtherDeviceProtocol) -> u8 {
 }
 
 fn query_protocol(dev: &HidDevice, protocol: OtherDeviceProtocol) -> Option<OtherDeviceBattery> {
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 65];
     match protocol {
         OtherDeviceProtocol::AudezeMaxwell => {
             let req = build_audeze_maxwell_request();
@@ -462,7 +462,7 @@ pub fn parse_dualshock4_usb_report(resp: &[u8]) -> Option<OtherDeviceBattery> {
     let bat_byte = resp[30];
     let cable_connected = (bat_byte & 0x10) != 0;
     let raw_step = bat_byte & 0x0F;
-    let level = (raw_step.min(10) * 10).min(100);
+    let level = raw_step.min(10) * 10;
     Some(OtherDeviceBattery::Active {
         level,
         charging: cable_connected && level < 100,

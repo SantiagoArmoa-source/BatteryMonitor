@@ -38,10 +38,15 @@ fn main() {
                     let mut fbuf = [0u8; 65];
                     fbuf[0] = 0x05;
                     if let Ok(n) = dev.get_feature_report(&mut fbuf) {
-                        println!(
-                            "  [OEM64 feature] Recibidos {n} bytes -> {:?}",
-                            parse_oem64_battery_response(&fbuf[..n.min(fbuf.len())])
-                        );
+                        if n > 0 {
+                            let slice = &fbuf[..n.min(fbuf.len())];
+                            println!(
+                                "  [OEM64 feature] Recibidos {n} bytes -> {:?}",
+                                parse_oem64_battery_response(slice)
+                            );
+                        } else {
+                            println!("  [OEM64 feature] 0 bytes recibidos.");
+                        }
                     }
                 }
             }
@@ -123,17 +128,16 @@ fn main() {
         match device.write(&req) {
             Ok(written) => {
                 println!("  [Intento 1 - write 0x04] Enviados {written} bytes.");
-                let mut buf = [0u8; 64];
+                let mut buf = [0u8; 65];
                 for read_try in 0..3 {
+                    buf.fill(0);
                     match device.read_timeout(&mut buf, 500) {
                         Ok(n) if n > 0 => {
                             let slice = &buf[..n.min(buf.len())];
                             println!("  [read #{read_try}] Recibidos {n} bytes:");
                             print_hex_indexed(slice);
                             print_parsed_details(slice);
-                            if parse_compx_battery_response(slice).is_none() {
-                                needs_cmd03_diag = true;
-                            }
+                            needs_cmd03_diag = parse_compx_battery_response(slice).is_none();
                         }
                         Ok(_) => {
                             println!("  [read #{read_try}] Timeout (0 bytes).");
@@ -180,7 +184,7 @@ fn main() {
             print_hex_indexed(&cmd03);
             if let Ok(written) = device.write(&cmd03) {
                 println!("  [write 0x03] Enviados {written} bytes.");
-                let mut buf = [0u8; 64];
+                let mut buf = [0u8; 65];
                 if let Ok(n) = device.read_timeout(&mut buf, 500) {
                     if n > 0 {
                         println!("  [read 0x03] Recibidos {n} bytes:");
@@ -195,6 +199,10 @@ fn main() {
 }
 
 fn print_parsed_details(slice: &[u8]) {
+    if !slice.is_empty() && slice.iter().all(|&b| b == 0xFF) {
+        println!("  -> Advertencia: buffer relleno con 0xFF (posible error/dispositivo ausente).");
+        return;
+    }
     if slice.len() >= 10 {
         let voltage_mv = u16::from_be_bytes([slice[8], slice[9]]);
         println!(

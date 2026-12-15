@@ -35,19 +35,6 @@ impl Default for PollInterval {
     }
 }
 
-impl TryFrom<u64> for PollInterval {
-    type Error = u64;
-
-    #[inline]
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        if (MIN_POLL_INTERVAL_SECS..=MAX_POLL_INTERVAL_SECS).contains(&value) {
-            Ok(Self(value))
-        } else {
-            Err(value)
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppConfig {
     pub show_taskbar_overlay: bool,

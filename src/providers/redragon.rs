@@ -86,8 +86,11 @@ impl HidProtocolHandler for RedragonProvider {
                 _ => 2,
             });
 
-            let vid = interfaces[0].vendor_id();
-            let pid = interfaces[0].product_id();
+            let Some(first) = interfaces.first() else {
+                continue;
+            };
+            let vid = first.vendor_id();
+            let pid = first.product_id();
             let known_mouse = lookup_known_compx_mouse(vid, pid);
             let display_name = known_mouse
                 .map(|(name, _)| name.to_string())
@@ -326,6 +329,7 @@ fn query_nordic64(device: &HidDevice) -> CompxResponse {
     }
     let mut buf = [0u8; 64];
     for _ in 0..3 {
+        buf.fill(0);
         let Some(slice) = hid_read_into(device, &mut buf, 150) else {
             break;
         };
@@ -343,6 +347,7 @@ fn query_compx17(device: &HidDevice) -> CompxResponse {
     if device.write(&req).is_ok() {
         let mut buf = [0u8; 64];
         for _ in 0..4 {
+            buf.fill(0);
             let Some(slice) = hid_read_into(device, &mut buf, 150) else {
                 break;
             };

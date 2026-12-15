@@ -265,31 +265,39 @@ fn get_device_property_bytes(
     Some((prop_type, buffer))
 }
 
-fn get_device_property_string(
-    hdev: HDEVINFO,
-    dev_info_data: &SP_DEVINFO_DATA,
-    key: &DEVPROPKEY,
-) -> Option<String> {
-    let (prop_type, bytes) = get_device_property_bytes(hdev, dev_info_data, key)?;
+fn decode_property_string(prop_type: DEVPROPTYPE, bytes: &[u8]) -> Option<String> {
     if prop_type != DEVPROP_TYPE_STRING {
         return None;
     }
-    decode_utf16_bytes(&bytes)
+    decode_utf16_bytes(bytes)
 }
 
-fn get_best_device_name(hdev: HDEVINFO, dev_info_data: &SP_DEVINFO_DATA) -> Option<String> {
+fn best_name_from_keys(fetch: impl Fn(&DEVPROPKEY) -> Option<String>) -> Option<String> {
     for key in [
         &DEVPKEY_Device_FriendlyName,
         &DEVPKEY_NAME,
         &DEVPKEY_Device_DeviceDesc,
     ] {
-        if let Some(val) = get_device_property_string(hdev, dev_info_data, key) {
+        if let Some(val) = fetch(key) {
             if !val.trim().is_empty() {
                 return Some(val);
             }
         }
     }
     None
+}
+
+fn get_device_property_string(
+    hdev: HDEVINFO,
+    dev_info_data: &SP_DEVINFO_DATA,
+    key: &DEVPROPKEY,
+) -> Option<String> {
+    let (prop_type, bytes) = get_device_property_bytes(hdev, dev_info_data, key)?;
+    decode_property_string(prop_type, &bytes)
+}
+
+fn get_best_device_name(hdev: HDEVINFO, dev_info_data: &SP_DEVINFO_DATA) -> Option<String> {
+    best_name_from_keys(|key| get_device_property_string(hdev, dev_info_data, key))
 }
 
 fn locate_devnode(instance_id: &str) -> Option<u32> {
@@ -307,25 +315,11 @@ fn locate_devnode(instance_id: &str) -> Option<u32> {
 
 fn get_devnode_property_string(devinst: u32, key: &DEVPROPKEY) -> Option<String> {
     let (prop_type, bytes) = get_devnode_property_bytes(devinst, key)?;
-    if prop_type != DEVPROP_TYPE_STRING {
-        return None;
-    }
-    decode_utf16_bytes(&bytes)
+    decode_property_string(prop_type, &bytes)
 }
 
 fn get_devnode_best_name(devinst: u32) -> Option<String> {
-    for key in [
-        &DEVPKEY_Device_FriendlyName,
-        &DEVPKEY_NAME,
-        &DEVPKEY_Device_DeviceDesc,
-    ] {
-        if let Some(s) = get_devnode_property_string(devinst, key) {
-            if !s.trim().is_empty() {
-                return Some(s);
-            }
-        }
-    }
-    None
+    best_name_from_keys(|key| get_devnode_property_string(devinst, key))
 }
 
 fn get_devnode_property_bytes(devinst: u32, key: &DEVPROPKEY) -> Option<(DEVPROPTYPE, Vec<u8>)> {

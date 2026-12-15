@@ -450,13 +450,22 @@ fn interface_priority(info: &DeviceInfo, preferred_iface: Option<i32>) -> u8 {
     }
 }
 
+fn update_direct_pct_flag(resp: &[u8], saw_direct_pct: &mut bool) {
+    if resp.len() >= 2 && resp[1] != 0x00 {
+        let raw = resp[1] & 0x7F;
+        if raw > 21 && raw <= 100 {
+            *saw_direct_pct = true;
+        }
+    }
+}
+
 fn query_protocol(
     dev: &HidDevice,
     protocol: SteelSeriesProtocol,
     direct_pct: bool,
     saw_direct_pct: &mut bool,
 ) -> Option<SteelSeriesBattery> {
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 65];
     match protocol {
         SteelSeriesProtocol::Arctis7 => {
             // Check connection status: [0x06, 0x14] -> resp[2] == 0x03
@@ -522,12 +531,7 @@ fn query_protocol(
             req[1] = cmd;
             if let Some(resp) = hid_write_read_into(dev, &req, &mut buf, 180) {
                 if let Some(parsed) = parse_modern_mouse_battery_mode(resp, cmd, direct_pct) {
-                    if resp.len() >= 2 && resp[1] != 0x00 {
-                        let raw = resp[1] & 0x7F;
-                        if raw > 21 && raw <= 100 {
-                            *saw_direct_pct = true;
-                        }
-                    }
+                    update_direct_pct_flag(resp, saw_direct_pct);
                     return Some(parsed);
                 }
             }
@@ -536,12 +540,7 @@ fn query_protocol(
             req[1] = alt;
             let resp = hid_write_read_into(dev, &req, &mut buf, 180)?;
             let parsed = parse_modern_mouse_battery_mode(resp, alt, direct_pct)?;
-            if resp.len() >= 2 && resp[1] != 0x00 {
-                let raw = resp[1] & 0x7F;
-                if raw > 21 && raw <= 100 {
-                    *saw_direct_pct = true;
-                }
-            }
+            update_direct_pct_flag(resp, saw_direct_pct);
             Some(parsed)
         }
         SteelSeriesProtocol::MouseRival650 => {
@@ -664,7 +663,7 @@ pub fn parse_nova_pro_battery(resp: &[u8]) -> Option<SteelSeriesBattery> {
     }
     let raw = resp[6];
     let level = if raw <= 8 {
-        ((raw as u16 * 100 + 4) / 8).min(100) as u8
+        ((raw as u16 * 100 + 4) / 8) as u8
     } else if raw <= 100 {
         raw
     } else {

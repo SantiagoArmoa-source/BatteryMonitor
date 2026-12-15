@@ -336,24 +336,8 @@ pub fn build_hidpp_request(
     func_id: u8,
     params: [u8; 3],
 ) -> Vec<u8> {
-    let len = if use_long {
-        HIDPP_LONG_LEN
-    } else {
-        HIDPP_SHORT_LEN
-    };
-    let mut pkt = vec![0u8; len];
-    pkt[0] = if use_long {
-        HIDPP_LONG_ID
-    } else {
-        HIDPP_SHORT_ID
-    };
-    pkt[1] = dev_idx;
-    pkt[2] = feature_idx;
-    pkt[3] = ((func_id & 0x0F) << 4) | (SW_ID & 0x0F);
-    pkt[4] = params[0];
-    pkt[5] = params[1];
-    pkt[6] = params[2];
-    pkt
+    let (buf, len) = build_hidpp_request_buf(use_long, dev_idx, feature_idx, func_id, params);
+    buf[..len].to_vec()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -698,7 +682,7 @@ pub fn lipo_mv_to_percent(mv: u16) -> u8 {
         let (lo_mv, lo_pct) = window[1];
         if mv <= hi_mv && mv >= lo_mv {
             let span_mv = (hi_mv - lo_mv) as u32;
-            let span_pct = (hi_pct - lo_pct) as u32;
+            let span_pct = hi_pct.saturating_sub(lo_pct) as u32;
             let offset = (mv - lo_mv) as u32;
             let interpolated = lo_pct as u32 + (offset * span_pct + span_mv / 2) / span_mv;
             return interpolated.min(100) as u8;

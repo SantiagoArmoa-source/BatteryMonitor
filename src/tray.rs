@@ -3,16 +3,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    CheckMenuRadioItem, GetCursorPos, GetWindowRect, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HMENU, HWND_TOPMOST,
+    MF_BYPOSITION, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use battery_monitor::icon::render_tray_icon_rgba;
@@ -21,13 +24,21 @@ use crate::autostart;
 use crate::config::{self, AppConfig};
 use crate::taskbar::{is_system_light_theme, TaskbarOverlay};
 use crate::ui::{
-    PollCommand, WM_APP_QUIT, WM_APP_STATE_CHANGED, WM_APP_SYNC_MENU, WM_APP_TOGGLE_MAIN,
+    ui_strings, PollCommand, UiLang, WM_APP_QUIT, WM_APP_REDOCK_HUD, WM_APP_SET_LANG_EN,
+    WM_APP_SET_LANG_ES, WM_APP_STATE_CHANGED, WM_APP_SYNC_MENU, WM_APP_TOGGLE_HUD,
+    WM_APP_TOGGLE_MAIN,
 };
 
 pub struct TrayHandle {
     tray_icon: TrayIcon,
+    toggle_item: MenuItem,
+    refresh_item: MenuItem,
+    hud_item: CheckMenuItem,
+    redock_hud_item: MenuItem,
     overlay_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
+    language_submenu: Submenu,
+    quit_item: MenuItem,
     last_light_theme: Option<bool>,
 }
 
@@ -36,12 +47,29 @@ impl TrayHandle {
         let _ = self.tray_icon.set_tooltip(Some(text));
     }
 
+    pub fn set_hud_checked(&self, checked: bool) {
+        self.hud_item.set_checked(checked);
+    }
+
     pub fn set_overlay_checked(&self, checked: bool) {
         self.overlay_item.set_checked(checked);
     }
 
     pub fn set_autostart_checked(&self, checked: bool) {
         self.autostart_item.set_checked(checked);
+    }
+
+    pub fn set_language(&self, lang: UiLang) {
+        let s = ui_strings(lang);
+        self.toggle_item.set_text(s.tray_toggle);
+        self.refresh_item.set_text(s.tray_poll_now);
+        self.hud_item.set_text(s.tray_show_hud);
+        self.redock_hud_item.set_text(s.tray_redock_hud);
+        self.overlay_item.set_text(s.tray_show_overlay);
+        self.autostart_item.set_text(s.tray_autostart);
+        self.language_submenu.set_text(s.language_menu);
+        mark_tray_lang_radio(&self.language_submenu, lang);
+        self.quit_item.set_text(s.tray_quit);
     }
 
     pub fn refresh_theme_icon(&mut self) {
@@ -70,6 +98,7 @@ pub fn post_to_main(hwnd_raw: isize, msg: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn init_tray(
     hwnd_raw: isize,
     cmd_tx: Sender<PollCommand>,
@@ -77,40 +106,54 @@ pub fn init_tray(
     app_config: Arc<Mutex<AppConfig>>,
     autostart_flag: Arc<AtomicBool>,
     autostart_error: Arc<Mutex<Option<String>>>,
+    initial_hud_enabled: bool,
+    initial_lang: UiLang,
 ) -> Result<TrayHandle, Box<dyn std::error::Error>> {
     let initial_overlay = app_config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .show_taskbar_overlay;
     let initial_autostart = autostart_flag.load(Ordering::SeqCst);
+    let s = ui_strings(initial_lang);
 
     let menu = Menu::new();
-    let toggle_item = MenuItem::new("Mostrar / Ocultar", true, None);
-    let refresh_item = MenuItem::new("Actualizar ahora", true, None);
+    let toggle_item = MenuItem::new(s.tray_toggle, true, None);
+    let refresh_item = MenuItem::new(s.tray_poll_now, true, None);
     let sep1 = PredefinedMenuItem::separator();
-    let overlay_item = CheckMenuItem::new(
-        "Mostrar en barra de tareas",
-        true,
-        initial_overlay,
-        None,
-    );
-    let autostart_item =
-        CheckMenuItem::new("Iniciar con Windows", true, initial_autostart, None);
+    let hud_item = CheckMenuItem::new(s.tray_show_hud, true, initial_hud_enabled, None);
+    let redock_hud_item = MenuItem::new(s.tray_redock_hud, true, None);
+    let overlay_item = CheckMenuItem::new(s.tray_show_overlay, true, initial_overlay, None);
+    let autostart_item = CheckMenuItem::new(s.tray_autostart, true, initial_autostart, None);
     let sep2 = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::new("Salir", true, None);
+    let language_submenu = Submenu::new(s.language_menu, true);
+    let lang_en_item = MenuItem::new(s.lang_en, true, None);
+    let lang_es_item = MenuItem::new(s.lang_es, true, None);
+    language_submenu.append(&lang_en_item)?;
+    language_submenu.append(&lang_es_item)?;
+    mark_tray_lang_radio(&language_submenu, initial_lang);
+    let sep3 = PredefinedMenuItem::separator();
+    let quit_item = MenuItem::new(s.tray_quit, true, None);
 
     menu.append(&toggle_item)?;
     menu.append(&refresh_item)?;
     menu.append(&sep1)?;
+    menu.append(&hud_item)?;
+    menu.append(&redock_hud_item)?;
     menu.append(&overlay_item)?;
     menu.append(&autostart_item)?;
     menu.append(&sep2)?;
+    menu.append(&language_submenu)?;
+    menu.append(&sep3)?;
     menu.append(&quit_item)?;
 
     let toggle_id = toggle_item.id().clone();
     let refresh_id = refresh_item.id().clone();
+    let hud_id = hud_item.id().clone();
+    let redock_hud_id = redock_hud_item.id().clone();
     let overlay_id = overlay_item.id().clone();
     let autostart_id = autostart_item.id().clone();
+    let lang_en_id = lang_en_item.id().clone();
+    let lang_es_id = lang_es_item.id().clone();
     let quit_id = quit_item.id().clone();
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -130,6 +173,10 @@ pub fn init_tray(
         } else if event.id == refresh_id {
             let _ = cmd_tx.send(PollCommand::PollNow);
             post_to_main(hwnd_raw, WM_APP_STATE_CHANGED);
+        } else if event.id == hud_id {
+            post_to_main(hwnd_raw, WM_APP_TOGGLE_HUD);
+        } else if event.id == redock_hud_id {
+            post_to_main(hwnd_raw, WM_APP_REDOCK_HUD);
         } else if event.id == overlay_id {
             let cfg_snapshot = {
                 let mut cfg = app_config.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,6 +198,10 @@ pub fn init_tray(
                 }
             }
             post_to_main(hwnd_raw, WM_APP_SYNC_MENU);
+        } else if event.id == lang_en_id {
+            post_to_main(hwnd_raw, WM_APP_SET_LANG_EN);
+        } else if event.id == lang_es_id {
+            post_to_main(hwnd_raw, WM_APP_SET_LANG_ES);
         } else if event.id == quit_id {
             post_to_main(hwnd_raw, WM_APP_QUIT);
         }
@@ -159,16 +210,32 @@ pub fn init_tray(
     let initial_light = is_system_light_theme();
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Monitor de Baterías")
+        .with_tooltip(s.app_title)
         .with_icon(create_battery_icon(initial_light)?)
         .build()?;
 
     Ok(TrayHandle {
         tray_icon,
+        toggle_item,
+        refresh_item,
+        hud_item,
+        redock_hud_item,
         overlay_item,
         autostart_item,
+        language_submenu,
+        quit_item,
         last_light_theme: Some(initial_light),
     })
+}
+
+fn mark_tray_lang_radio(submenu: &Submenu, lang: UiLang) {
+    unsafe {
+        let hmenu = HMENU(submenu.hpopupmenu() as *mut c_void);
+        if !hmenu.0.is_null() {
+            let active_pos = if lang == UiLang::En { 0u32 } else { 1u32 };
+            let _ = CheckMenuRadioItem(hmenu, 0, 1, active_pos, MF_BYPOSITION.0);
+        }
+    }
 }
 
 pub fn show_window_near_tray(hwnd: HWND) {
@@ -241,16 +308,18 @@ unsafe fn position_near_tray(hwnd: HWND) {
     }
 }
 
+const POPUP_MARGIN_PX: i32 = 12;
+
 pub(crate) fn compute_popup_position(
     work_area: &RECT,
     width: i32,
     height: i32,
     cursor: Option<POINT>,
 ) -> (i32, i32) {
-    let min_x = work_area.left + 12;
-    let max_x = (work_area.right - width - 12).max(work_area.left);
-    let min_y = work_area.top + 12;
-    let max_y = (work_area.bottom - height - 12).max(work_area.top);
+    let min_x = work_area.left + POPUP_MARGIN_PX;
+    let max_x = (work_area.right - width - POPUP_MARGIN_PX).max(work_area.left);
+    let min_y = work_area.top + POPUP_MARGIN_PX;
+    let max_y = (work_area.bottom - height - POPUP_MARGIN_PX).max(work_area.top);
 
     if let Some(pt) = cursor {
         let desired_x = pt.x - width / 2;

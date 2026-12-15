@@ -170,9 +170,9 @@ impl HidProtocolHandler for CorsairProvider {
                 }
                 CorsairProtocol::BragiSingle => {
                     let targets: &[u8] = if connection == ConnectionType::Wired {
-                        &[0x08]
+                        &[BRAGI_MARKER]
                     } else {
-                        &[0x09, 0x08]
+                        &[BRAGI_MARKER | 1, BRAGI_MARKER]
                     };
                     'iface_single: for info in interfaces {
                         let Ok(dev) = info.open_device(api) else {

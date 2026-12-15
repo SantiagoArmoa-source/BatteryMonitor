@@ -17,9 +17,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromWindow, SelectObject, SetBkMode,
     SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, HBITMAP, HDC, HFONT,
+    HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -33,9 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     GWL_EXSTYLE, GWLP_USERDATA, HWND_MESSAGE, HWND_TOPMOST, IDC_HAND, MSG, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NCDESTROY,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONUP, WM_NCDESTROY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use battery_monitor::icon::{sdf_round_box, sdf_segment};
@@ -550,6 +550,10 @@ unsafe fn sync_all_taskbars(ctrl_hwnd: HWND, state: &mut ControllerState) {
         }
 
         let hmon_taskbar = MonitorFromWindow(taskbar_hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon_taskbar.0.is_null() {
+            hide_slot(slot);
+            continue;
+        }
         let mut mon_info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -666,11 +670,15 @@ unsafe fn sync_all_taskbars(ctrl_hwnd: HWND, state: &mut ControllerState) {
             slot.rendered_dpi = cand_dpi;
             slot.rendered_light_theme = Some(light_theme);
             slot.rendered_size = (width, height);
-            slot.last_pos_size = Some(pos_size);
         }
 
         let actually_visible = slot.visible && IsWindowVisible(slot.overlay_hwnd).as_bool();
         if !actually_visible || pos_changed || cand_above {
+            let flags = if actually_visible && !pos_changed {
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+            } else {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            };
             let _ = SetWindowPos(
                 slot.overlay_hwnd,
                 HWND_TOPMOST,
@@ -678,9 +686,11 @@ unsafe fn sync_all_taskbars(ctrl_hwnd: HWND, state: &mut ControllerState) {
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                flags,
             );
             slot.visible = true;
+            slot.last_pos_size = Some(pos_size);
+        } else if needs_redraw {
             slot.last_pos_size = Some(pos_size);
         }
     }
@@ -916,13 +926,13 @@ unsafe fn get_visible_window_rect(hwnd: HWND) -> Option<RECT> {
     GetWindowRect(hwnd, &mut rect).ok().map(|_| rect)
 }
 
-pub(crate) fn rect_intersection_size(a: &RECT, b: &RECT) -> (i32, i32) {
+fn rect_intersection_size(a: &RECT, b: &RECT) -> (i32, i32) {
     let w = (a.right.min(b.right) - a.left.max(b.left)).max(0);
     let h = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0);
     (w, h)
 }
 
-pub(crate) fn rects_intersect(a: &RECT, b: &RECT) -> bool {
+fn rects_intersect(a: &RECT, b: &RECT) -> bool {
     let (w, h) = rect_intersection_size(a, b);
     w > 0 && h > 0
 }
@@ -934,32 +944,39 @@ pub(crate) fn is_system_light_theme() -> bool {
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &mut hkey).is_err() {
             return false;
         }
-        let mut val: u32 = 0;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        let mut reg_type = REG_VALUE_TYPE::default();
-        let res = RegQueryValueExW(
-            hkey,
-            w!("SystemUsesLightTheme"),
-            None,
-            Some(&mut reg_type),
-            Some(&mut val as *mut u32 as *mut u8),
-            Some(&mut size),
-        );
+        let query_dword = |name: windows::core::PCWSTR| -> Option<u32> {
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut reg_type = REG_VALUE_TYPE::default();
+            let res = RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                Some(&mut reg_type),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut size),
+            );
+            res.is_ok().then_some(val)
+        };
+        let val = query_dword(w!("SystemUsesLightTheme"))
+            .or_else(|| query_dword(w!("AppsUseLightTheme")));
         let _ = RegCloseKey(hkey);
-        res.is_ok() && val == 1
+        val == Some(1)
     }
 }
 
-struct DibSurface {
-    hdc: HDC,
+pub(crate) struct DibSurface {
+    pub(crate) hdc: HDC,
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
     bits: *mut u8,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
     byte_len: usize,
 }
 
 impl DibSurface {
-    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+    pub(crate) unsafe fn new(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -999,16 +1016,14 @@ impl DibSurface {
             bitmap,
             old_bitmap,
             bits: bits_ptr as *mut u8,
+            width,
+            height,
             byte_len,
         })
     }
 
-    unsafe fn slice_mut(&mut self) -> &mut [u8] {
+    pub(crate) unsafe fn slice_mut(&mut self) -> &mut [u8] {
         std::slice::from_raw_parts_mut(self.bits, self.byte_len)
-    }
-
-    unsafe fn slice(&self) -> &[u8] {
-        std::slice::from_raw_parts(self.bits, self.byte_len)
     }
 }
 
@@ -1050,13 +1065,14 @@ unsafe fn ensure_cached_dib(
 }
 
 unsafe fn create_ui_font(scale: f32) -> HFONT {
-    let font_height = -(13.5 * scale).round() as i32;
+    let clamped_scale = scale.clamp(1.0, 8.0);
+    let font_height = -(12.0 * clamped_scale).round() as i32;
     CreateFontW(
         font_height,
         0,
         0,
         0,
-        400,
+        FW_MEDIUM.0 as i32,
         0,
         0,
         0,
@@ -1069,8 +1085,8 @@ unsafe fn create_ui_font(scale: f32) -> HFONT {
     )
 }
 
-unsafe fn with_utf16_stack<R>(text: &str, f: impl FnOnce(&mut [u16]) -> R) -> R {
-    let mut stack = [0u16; 64];
+pub(crate) fn with_utf16_stack<R>(text: &str, f: impl FnOnce(&mut [u16]) -> R) -> R {
+    let mut stack = [0u16; 128];
     let mut len = 0usize;
     let mut overflow = false;
     for unit in text.encode_utf16() {
@@ -1110,7 +1126,7 @@ unsafe fn measure_overlay_size(
     scale: f32,
 ) -> (i32, i32) {
     let icon_size = (18.0 * scale).round() as i32;
-    let icon_gap = (5.0 * scale).round() as i32;
+    let icon_gap = (4.0 * scale).round() as i32;
     let item_gap = (14.0 * scale).round() as i32;
     let pad_x = (8.0 * scale).round() as i32;
     let height = (32.0 * scale).round() as i32;
@@ -1167,14 +1183,14 @@ unsafe fn render_layered_bitmap(
     let mut text_scratch = ensure_cached_dib(cached_scratch, scratch_w, height);
 
     let icon_size = (18.0 * scale).round() as i32;
-    let icon_gap = (5.0 * scale).round() as i32;
+    let icon_gap = (4.0 * scale).round() as i32;
     let item_gap = (14.0 * scale).round() as i32;
     let pad_x = (8.0 * scale).round() as i32;
 
     let base_fg: [u8; 3] = if light_theme {
-        [24, 24, 27]
+        [0x14, 0x14, 0x14]
     } else {
-        [243, 244, 246]
+        [0xFF, 0xFF, 0xFF]
     };
 
     let mut cursor_x = pad_x;
@@ -1255,17 +1271,26 @@ unsafe fn draw_text_antialiased(
     text: &str,
     fg_rgb: [u8; 3],
 ) -> i32 {
-    if x >= dst_w || box_h <= 0 || dst_w <= 0 || dst_h <= 0 || font.0.is_null() {
+    let scratch_hdc = scratch.hdc;
+    let scratch_buf = scratch.slice_mut();
+    if x >= dst_w
+        || box_h <= 0
+        || dst_w <= 0
+        || dst_h <= 0
+        || scratch_w <= 0
+        || scratch_hdc.0.is_null()
+        || font.0.is_null()
+    {
         return 0;
     }
 
-    scratch.slice_mut().fill(0);
+    scratch_buf.fill(0);
 
-    let old_font = SelectObject(scratch.hdc, font);
-    let text_w = measure_text_width(scratch.hdc, text).clamp(0, scratch_w);
+    let old_font = SelectObject(scratch_hdc, font);
+    let text_w = measure_text_width(scratch_hdc, text).clamp(0, scratch_w);
 
-    SetBkMode(scratch.hdc, TRANSPARENT);
-    SetTextColor(scratch.hdc, COLORREF(0x00FF_FFFF));
+    SetBkMode(scratch_hdc, TRANSPARENT);
+    SetTextColor(scratch_hdc, COLORREF(0x00FF_FFFF));
 
     let mut rc = RECT {
         left: 0,
@@ -1275,16 +1300,15 @@ unsafe fn draw_text_antialiased(
     };
     with_utf16_stack(text, |wide| {
         DrawTextW(
-            scratch.hdc,
+            scratch_hdc,
             wide,
             &mut rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     });
 
-    SelectObject(scratch.hdc, old_font);
+    SelectObject(scratch_hdc, old_font);
 
-    let src = scratch.slice();
     let max_y = dst_h.min(box_h);
     let start_px = (-x).max(0);
     let end_px = text_w.min(dst_w - x);
@@ -1293,14 +1317,15 @@ unsafe fn draw_text_antialiased(
         for py in 0..max_y {
             for px in start_px..end_px {
                 let s_idx = ((py * scratch_w + px) * 4) as usize;
-                let Some(&lum) = src.get(s_idx + 2) else {
+                let Some(&lum) = scratch_buf.get(s_idx + 2) else {
                     continue;
                 };
                 if lum == 0 {
                     continue;
                 }
+                let alpha = calibrate_stroke_alpha(lum as f32 / 255.0);
                 let d_idx = ((py * dst_w + (x + px)) * 4) as usize;
-                blend_premul(dst_bgra, d_idx, fg_rgb, lum);
+                blend_premul(dst_bgra, d_idx, fg_rgb, alpha);
             }
         }
     }
@@ -1350,24 +1375,31 @@ fn item_color(dev: &DeviceBattery, base_fg: [u8; 3]) -> [u8; 3] {
 
 #[inline]
 fn blend_premul(buf: &mut [u8], idx: usize, rgb: [u8; 3], alpha: u8) {
-    if idx + 3 >= buf.len() {
+    if idx + 3 >= buf.len() || alpha == 0 {
         return;
     }
-    let a = alpha as u16;
+    let a = alpha as u32;
+    let src_b = ((rgb[2] as u32 * a + 127) / 255) as u8;
+    let src_g = ((rgb[1] as u32 * a + 127) / 255) as u8;
+    let src_r = ((rgb[0] as u32 * a + 127) / 255) as u8;
+
+    let dst_b = buf[idx] as u32;
+    let dst_g = buf[idx + 1] as u32;
+    let dst_r = buf[idx + 2] as u32;
+    let dst_a = buf[idx + 3] as u32;
+
+    if dst_b == 0 && dst_g == 0 && dst_r == 0 && dst_a <= 1 {
+        buf[idx] = src_b;
+        buf[idx + 1] = src_g;
+        buf[idx + 2] = src_r;
+        buf[idx + 3] = alpha;
+        return;
+    }
+
     let inv = 255 - a;
-
-    let src_b = (rgb[2] as u16 * a + 127) / 255;
-    let src_g = (rgb[1] as u16 * a + 127) / 255;
-    let src_r = (rgb[0] as u16 * a + 127) / 255;
-
-    let dst_b = buf[idx] as u16;
-    let dst_g = buf[idx + 1] as u16;
-    let dst_r = buf[idx + 2] as u16;
-    let dst_a = buf[idx + 3] as u16;
-
-    buf[idx] = (src_b + (dst_b * inv + 127) / 255).min(255) as u8;
-    buf[idx + 1] = (src_g + (dst_g * inv + 127) / 255).min(255) as u8;
-    buf[idx + 2] = (src_r + (dst_r * inv + 127) / 255).min(255) as u8;
+    buf[idx] = (src_b as u32 + (dst_b * inv + 127) / 255).min(255) as u8;
+    buf[idx + 1] = (src_g as u32 + (dst_g * inv + 127) / 255).min(255) as u8;
+    buf[idx + 2] = (src_r as u32 + (dst_r * inv + 127) / 255).min(255) as u8;
     buf[idx + 3] = (a + (dst_a * inv + 127) / 255).min(255) as u8;
 }
 
@@ -1383,12 +1415,40 @@ pub(crate) fn draw_device_icon(
     kind: DeviceKind,
     rgb: [u8; 3],
 ) {
-    if size <= 0 || buf_w <= 0 || buf_h <= 0 {
+    draw_device_icon_styled(buf, buf_w, buf_h, ox, oy, size, scale, kind, rgb, 1.5, 100);
+}
+
+#[inline]
+fn calibrate_stroke_alpha(cov: f32) -> u8 {
+    if cov <= 0.0 {
+        return 0;
+    }
+    ((cov / 0.80).clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_device_icon_styled(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    ox: i32,
+    oy: i32,
+    size: i32,
+    scale: f32,
+    kind: DeviceKind,
+    rgb: [u8; 3],
+    stroke_px: f32,
+    opacity_pct: u8,
+) {
+    if size <= 0 || buf_w <= 0 || buf_h <= 0 || opacity_pct == 0 {
         return;
     }
     let size_f = size as f32;
-    let half_stroke = (0.75 * scale) / size_f;
-    let aa = 0.65 / size_f;
+    let half_stroke = (0.5 * stroke_px * scale) / size_f;
+    let aa = 0.50 / size_f;
+    let opacity = opacity_pct.min(100) as u32;
 
     for py in 0..size {
         let dy = oy + py;
@@ -1411,10 +1471,15 @@ pub(crate) fn draw_device_icon(
                     cov += alpha;
                 }
             }
-            let alpha = ((cov / 16.0) * 255.0).round() as u8;
-            if alpha > 0 {
+            let raw_alpha = calibrate_stroke_alpha(cov / 16.0);
+            let eff_alpha = if opacity == 100 {
+                raw_alpha
+            } else {
+                ((raw_alpha as u32 * opacity + 50) / 100) as u8
+            };
+            if eff_alpha > 0 {
                 let idx = ((dy * buf_w + dx) * 4) as usize;
-                blend_premul(buf, idx, rgb, alpha);
+                blend_premul(buf, idx, rgb, eff_alpha);
             }
         }
     }
@@ -1519,5 +1584,66 @@ mod tests {
         let mut px = [0u8, 0, 0, 1];
         blend_premul(&mut px, 0, [200, 100, 50], 255);
         assert_eq!(px, [50, 100, 200, 255]);
+    }
+
+    #[test]
+    fn glyph_stroke_core_reaches_pure_alpha_255_and_dims_when_idle() {
+        assert_eq!(calibrate_stroke_alpha(0.0), 0);
+        assert!(calibrate_stroke_alpha(0.40) > 0 && calibrate_stroke_alpha(0.40) < 255);
+        assert_eq!(calibrate_stroke_alpha(0.80), 255);
+        assert_eq!(calibrate_stroke_alpha(1.0), 255);
+
+        let size = 14i32;
+        let mut active_buf = vec![0u8; (size * size * 4) as usize];
+        draw_device_icon_styled(
+            &mut active_buf,
+            size,
+            size,
+            0,
+            0,
+            size,
+            1.0,
+            DeviceKind::Mouse,
+            [0xFF, 0xFF, 0xFF],
+            1.4,
+            100,
+        );
+        let pure_white_pixels = active_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == [0xFF, 0xFF, 0xFF, 255])
+            .count();
+        let edge_aa_pixels = active_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0 && px[3] < 255)
+            .count();
+        assert!(pure_white_pixels > 0, "stroke core must hit pure #FFFFFF alpha=255");
+        assert!(edge_aa_pixels > 0, "subpixel edges must stay anti-aliased");
+
+        let mut idle_buf = vec![0u8; (size * size * 4) as usize];
+        draw_device_icon_styled(
+            &mut idle_buf,
+            size,
+            size,
+            0,
+            0,
+            size,
+            1.0,
+            DeviceKind::Mouse,
+            [0xFF, 0xFF, 0xFF],
+            1.4,
+            55,
+        );
+        let max_idle_alpha = idle_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_idle_alpha, 140);
     }
 }
